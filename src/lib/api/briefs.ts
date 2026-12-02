@@ -332,6 +332,23 @@ export interface PayBriefResponse {
    * brief's state with `resumeBrief` instead of opening a checkout.
    */
   paymentUrl?: string;
+  /** Paystack access code; empty when the active provider is Flutterwave. */
+  accessCode?: string;
+  /** Active payment provider. Absent on an older backend, meaning Paystack. */
+  provider?: 'paystack' | 'flutterwave';
+  /** Flutterwave popup parameters, used exactly as given. Null for Paystack. */
+  inline?: FlutterwaveInline | null;
+}
+
+export interface FlutterwaveInline {
+  publicKey: string;
+  txRef: string;
+  /** Naira, not kobo. */
+  amount: number;
+  currency: string;
+  customer: { email: string; [key: string]: unknown };
+  meta?: Record<string, unknown>;
+  customizations?: Record<string, unknown>;
 }
 
 /**
