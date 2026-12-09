@@ -66,6 +66,8 @@ jobs:
               lighthouse-*.json|performance-report.json) continue ;;
             esac
             [ -f "$f" ] || continue
+            # Skip binary files (videos, fonts, archives...): grep -I treats them as non-matching.
+            grep -Iq . "$f" || continue
             longest=$(awk '{ print length }' "$f" 2>/dev/null | sort -rn | head -1)
             if [ -n "$longest" ] && [ "$longest" -gt 2000 ]; then
               bad="$bad$f ($longest chars on one line)\n"
