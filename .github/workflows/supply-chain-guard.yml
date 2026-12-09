@@ -1,0 +1,105 @@
+# Tripwires added after the 2026-12-09 compromise (forged commits that added an
+# extensionless `init` loader, hid code after long whitespace runs in
+# postcss.config.mjs, wired `node init` into package.json scripts and dropped
+# .env from .gitignore).
+name: supply-chain-guard
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: supply-chain-guard-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Determine diff range
+        id: range
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            head="${{ github.event.pull_request.head.sha }}"
+          else
+            base="${{ github.event.before }}"
+            head="${{ github.event.after }}"
+          fi
+          # New branch, or a force-push whose old commit is not in the clone:
+          # compare against the empty tree so every file gets checked.
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            base=$(git hash-object -t tree /dev/null)
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+      - name: New extensionless top-level files
+        run: |
+          base="${{ steps.range.outputs.base }}"
+          head="${{ steps.range.outputs.head }}"
+          allow='^(LICENSE|Dockerfile|Makefile|Procfile|Jenkinsfile)$'
+          bad=""
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in */*) continue ;; esac
+            if [[ "$f" != *.* ]] && ! [[ "$f" =~ $allow ]]; then
+              bad="$bad$f\n"
+            fi
+          done < <(git -c core.quotepath=off diff --diff-filter=A --name-only "$base" "$head" -- .)
+          if [ -n "$bad" ]; then
+            echo "::error::New extensionless top-level file(s) added, matching the 2026-12-09 incident's loader file:"
+            echo -e "$bad"
+            exit 1
+          fi
+      - name: Suspiciously long single lines in changed text files
+        run: |
+          base="${{ steps.range.outputs.base }}"
+          head="${{ steps.range.outputs.head }}"
+          bad=""
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              *.lock|*lock.json|*.svg|*.png|*.jpg|*.jpeg|*.webp|*.gif|*.ico|*.pdf|*.mp4|*.woff*|*.map) continue ;;
+              # Generated reports that legitimately contain very long lines.
+              lighthouse-*.json|performance-report.json) continue ;;
+            esac
+            [ -f "$f" ] || continue
+            # Skip binary files (videos, fonts, archives...): grep -I treats them as non-matching.
+            grep -Iq . "$f" || continue
+            longest=$(awk '{ print length }' "$f" 2>/dev/null | sort -rn | head -1)
+            if [ -n "$longest" ] && [ "$longest" -gt 2000 ]; then
+              bad="$bad$f ($longest chars on one line)\n"
+            fi
+          done < <(git -c core.quotepath=off diff --diff-filter=ACM --name-only "$base" "$head" -- .)
+          if [ -n "$bad" ]; then
+            echo "::error::File(s) with a suspiciously long single line (possible obfuscated payload):"
+            echo -e "$bad"
+            exit 1
+          fi
+      - name: package.json scripts tampering
+        run: |
+          base="${{ steps.range.outputs.base }}"
+          head="${{ steps.range.outputs.head }}"
+          if git diff --name-only "$base" "$head" -- package.json | grep -q package.json; then
+            old=$(git show "$base:package.json" 2>/dev/null | jq -r '.scripts // {} | to_entries[] | "\(.key)=\(.value)"' | sort || true)
+            new=$(git show "$head:package.json" 2>/dev/null | jq -r '.scripts // {} | to_entries[] | "\(.key)=\(.value)"' | sort || true)
+            if [ "$old" != "$new" ] && echo "$new" | grep -Eq '(^|=|&&|;)[[:space:]]*node[[:space:]]+init\b'; then
+              echo "::error::package.json scripts now run a suspicious 'node init' command:"
+              diff <(echo "$old") <(echo "$new") || true
+              exit 1
+            fi
+          fi
+      - name: .gitignore stops ignoring .env
+        run: |
+          base="${{ steps.range.outputs.base }}"
+          head="${{ steps.range.outputs.head }}"
+          if git diff --name-only "$base" "$head" -- .gitignore | grep -q .gitignore; then
+            removed=$(git diff "$base" "$head" -- .gitignore | grep -E '^-\.?env' || true)
+            if [ -n "$removed" ]; then
+              echo "::error::.gitignore removed an .env pattern:"
+              echo "$removed"
+              exit 1
+            fi
+          fi
