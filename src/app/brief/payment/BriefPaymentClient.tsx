@@ -13,6 +13,7 @@ import {
   resumeBrief,
   verifyBriefPayment,
   type BriefResumeResponse,
+  type FlutterwaveInline,
 } from '@/lib/api/briefs';
 import { getStoredGuestBriefToken } from '@/lib/guest-brief-token';
 import { formatNaira } from '@/lib/format';
@@ -26,6 +27,41 @@ import { toast } from '@/lib/toast';
  * for prop compatibility with the shared checkout form.
  */
 const BRIEF_OFFER_ID = 'brief_mobilization';
+
+const FLUTTERWAVE_SCRIPT_URL = 'https://checkout.flutterwave.com/v3.js';
+
+interface FlutterwavePopup {
+  close?: () => void;
+}
+
+type FlutterwaveCheckoutFn = (config: Record<string, unknown>) => FlutterwavePopup | void;
+
+declare global {
+  interface Window {
+    FlutterwaveCheckout?: FlutterwaveCheckoutFn;
+  }
+}
+
+let flutterwaveScriptPromise: Promise<void> | null = null;
+
+/** Loads Flutterwave's inline script once; a failed load can be retried. */
+function loadFlutterwaveScript(): Promise<void> {
+  if (typeof window !== 'undefined' && window.FlutterwaveCheckout) return Promise.resolve();
+  if (flutterwaveScriptPromise) return flutterwaveScriptPromise;
+  flutterwaveScriptPromise = new Promise<void>((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = FLUTTERWAVE_SCRIPT_URL;
+    script.async = true;
+    script.onload = () => resolve();
+    script.onerror = () => {
+      script.remove();
+      flutterwaveScriptPromise = null;
+      reject(new Error('Could not load the payment window. Please try again.'));
+    };
+    document.head.appendChild(script);
+  });
+  return flutterwaveScriptPromise;
+}
 
 const TERMS_URL = 'https://www.stardustcreatornetwork.com/legal/terms';
 
@@ -283,11 +319,45 @@ export default function BriefPaymentClient() {
     [token]
   );
 
+  /**
+   * Opens Flutterwave's popup with the server-provided values exactly as
+   * given. `redirect_url` is deliberately never set: it takes precedence over
+   * `callback` and would navigate the page away. The callback is not trusted
+   * on its own; it only triggers server-side verification.
+   */
+  async function openFlutterwave(inline: FlutterwaveInline) {
+    await loadFlutterwaveScript();
+    const checkout = window.FlutterwaveCheckout;
+    if (!checkout) throw new Error('Could not load the payment window. Please try again.');
+
+    let popup: FlutterwavePopup | void = undefined;
+    let settled = false;
+    popup = checkout({
+      public_key: inline.publicKey,
+      tx_ref: inline.txRef,
+      amount: inline.amount,
+      currency: inline.currency,
+      customer: inline.customer,
+      meta: inline.meta,
+      customizations: inline.customizations,
+      callback: () => {
+        settled = true;
+        popup?.close?.();
+        void confirmPayment();
+      },
+      onclose: (incomplete?: boolean) => {
+        // `true` means the buyer closed it without paying. After a completed
+        // payment the callback has already started verification.
+        if (incomplete && !settled) setIsSubmitting(false);
+      },
+    });
+  }
+
   async function handleCheckoutSubmit(values: CheckoutValues) {
     if (!token) return;
     setIsSubmitting(true);
     try {
-      const { paymentUrl } = await payBrief({
+      const { paymentUrl, accessCode, provider, inline } = await payBrief({
         token,
         payerFirstName: values.firstName,
         payerLastName: values.lastName,
@@ -297,28 +367,35 @@ export default function BriefPaymentClient() {
 
       // No checkout to open means the fee settled server-side (e.g. a
       // 100%-off code), so go straight to re-reading the brief's state.
-      if (!paymentUrl) {
+      if (!paymentUrl && !accessCode && !inline) {
         await refreshFromResume();
         return;
       }
 
-      const accessCode = paymentUrl.split('/').pop();
-      if (!accessCode) {
-        throw new Error('Invalid payment session. Please try again.');
+      // Act on the provider in this response, never a cached value: an admin
+      // can switch providers between page load and click. Nothing redirects.
+      if ((provider === undefined || provider === 'paystack') && accessCode) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const { default: PaystackPop } = (await import('@paystack/inline-js')) as any;
+        const trans = new PaystackPop().resumeTransaction(accessCode);
+
+        trans.onSuccess = () => {
+          void confirmPayment();
+        };
+        trans.onError = () => {
+          toast.error('Payment failed. Please try again.');
+          setIsSubmitting(false);
+        };
+        trans.onCancel = () => setIsSubmitting(false);
+        return;
       }
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const { default: PaystackPop } = (await import('@paystack/inline-js')) as any;
-      const trans = new PaystackPop().resumeTransaction(accessCode);
+      if (provider === 'flutterwave' && inline) {
+        await openFlutterwave(inline);
+        return;
+      }
 
-      trans.onSuccess = () => {
-        void confirmPayment();
-      };
-      trans.onError = () => {
-        toast.error('Payment failed. Please try again.');
-        setIsSubmitting(false);
-      };
-      trans.onCancel = () => setIsSubmitting(false);
+      throw new Error('Invalid payment session. Please try again.');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Something went wrong. Please try again.');
       setIsSubmitting(false);
